@@ -269,16 +269,28 @@ class SettingsDialog(Gtk.Dialog):
 
 
 class YouTrackLinkDialog(Gtk.Dialog):
-    """Dialog to link an entry to a YouTrack issue."""
+    """Dialog to link an entry to a YouTrack issue with search filter."""
 
     def __init__(self, parent, issues: list, current_issue_id: Optional[str] = None):
         super().__init__(title="🔗 Vincular con YouTrack", transient_for=parent, flags=Gtk.DialogFlags.MODAL)
-        self.set_default_size(500, 400)
+        self.set_default_size(500, 450)
         self.selected_issue = None
+        self.issues = issues
+        self.current_issue_id = current_issue_id
 
         content = self.get_content_area()
         content.set_spacing(12)
         content.set_border_width(12)
+
+        # Search entry
+        search_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        search_label = Gtk.Label(label="🔍 Buscar:")
+        search_box.pack_start(search_label, False, False, 0)
+        self.search_entry = Gtk.Entry()
+        self.search_entry.set_placeholder_text("Filtrar por ID o descripción...")
+        self.search_entry.connect("changed", self._on_search_changed)
+        search_box.pack_start(self.search_entry, True, True, 0)
+        content.pack_start(search_box, False, False, 0)
 
         label = Gtk.Label(label="<b>Selecciona una issue:</b>", use_markup=True)
         label.set_halign(Gtk.Align.START)
@@ -307,6 +319,23 @@ class YouTrackLinkDialog(Gtk.Dialog):
 
         content.pack_start(btn_box, False, False, 0)
         content.show_all()
+
+    def _on_search_changed(self, entry):
+        text = entry.get_text().strip().lower()
+        if text:
+            filtered = [
+                issue for issue in self.issues
+                if text in issue.id_readable.lower() or text in issue.summary.lower()
+            ]
+        else:
+            filtered = self.issues
+        self._clear_and_populate(filtered, self.current_issue_id)
+
+    def _clear_and_populate(self, issues: list, current_issue_id: Optional[str]):
+        for child in self.list_box.get_children():
+            self.list_box.remove(child)
+        self._populate_issues(issues, current_issue_id)
+        self.list_box.show_all()
 
     def _populate_issues(self, issues: list, current_issue_id: Optional[str]):
         for issue in issues:

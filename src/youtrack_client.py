@@ -76,10 +76,14 @@ class YouTrackClient:
             raise YouTrackConnectionError("Request timed out") from e
 
     def get_my_open_issues(self) -> List[YouTrackIssue]:
-        """Fetch open issues assigned to the authenticated user."""
-        query = "for: me #Unresolved"
+        """Fetch issues assigned to the authenticated user.
+
+        Returns all issues assigned to the user regardless of state,
+        excluding only those in the final 'Done' state.
+        """
+        query = "for: me -#Done"
         fields = "id,idReadable,summary,project(name)"
-        path = f"/issues?query={urllib.parse.quote(query)}&fields={urllib.parse.quote(fields)}&$top=100"
+        path = f"/issues?query={urllib.parse.quote(query)}&fields={urllib.parse.quote(fields)}&$top=200"
 
         result = self._request("GET", path)
         issues = []
@@ -95,6 +99,8 @@ class YouTrackClient:
                     project_name=project_name,
                 )
             )
+        # Sort alphabetically by issue ID (e.g. PR-51, PR-52, SOP-27)
+        issues.sort(key=lambda i: i.id_readable)
         return issues
 
     def add_work_item(
