@@ -1005,7 +1005,7 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         self._update_summary()
 
     def _on_add_manual(self, _button):
-        """Handle add manual entry button."""
+        """Handle add manual entry button - adds a new annotation."""
         now = datetime.now()
         hour = now.hour
         hour_start = f"{hour:02d}:00"
@@ -1017,18 +1017,28 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         except DatabaseError as e:
             print(f"Failed to get entry: {e}", file=sys.stderr)
             existing = None
-        existing_note = existing.note if existing else ""
 
-        dialog = QuickNoteDialog(self, hour_start, hour_end, existing_note)
+        # Always create a new annotation - don't show existing notes
+        dialog = QuickNoteDialog(self, hour_start, hour_end, "")
         dialog.run()
         if dialog.saved:
             text = dialog.get_text()
             try:
                 if existing:
-                    self.app.db.update_note(existing.id, text)
-                    self.app.db.update_imputed(existing.id, dialog.imputed)
+                    # Add annotation to existing entry
+                    self.app.db.create_annotation(
+                        existing.id,
+                        note=text,
+                        imputed=dialog.imputed
+                    )
                 else:
-                    self.app.db.create_entry(today, hour_start, hour_end, note=text, imputed=dialog.imputed)
+                    # Create entry and first annotation
+                    entry_id = self.app.db.create_entry(today, hour_start, hour_end)
+                    self.app.db.create_annotation(
+                        entry_id,
+                        note=text,
+                        imputed=dialog.imputed
+                    )
                 self.load_entries()
             except DatabaseError as e:
                 print(f"Failed to save manual entry: {e}", file=sys.stderr)
