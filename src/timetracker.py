@@ -269,14 +269,15 @@ class SettingsDialog(Gtk.Dialog):
 
 
 class YouTrackLinkDialog(Gtk.Dialog):
-    """Dialog to link an entry to a YouTrack issue with search filter."""
+    """Dialog to link an entry to a YouTrack issue with live search and filters."""
 
-    def __init__(self, parent, issues: list, current_issue_id: Optional[str] = None):
+    def __init__(self, parent, client: YouTrackClient, current_issue_id: Optional[str] = None):
         super().__init__(title="🔗 Vincular con YouTrack", transient_for=parent, flags=Gtk.DialogFlags.MODAL)
-        self.set_default_size(500, 450)
+        self.set_default_size(600, 500)
         self.selected_issue = None
-        self.issues = issues
+        self.client = client
         self.current_issue_id = current_issue_id
+        self._search_debounce_id = None
 
         content = self.get_content_area()
         content.set_spacing(12)
@@ -287,23 +288,49 @@ class YouTrackLinkDialog(Gtk.Dialog):
         search_label = Gtk.Label(label="🔍 Buscar:")
         search_box.pack_start(search_label, False, False, 0)
         self.search_entry = Gtk.Entry()
-        self.search_entry.set_placeholder_text("Filtrar por ID o descripción...")
-        self.search_entry.connect("changed", self._on_search_changed)
+        self.search_entry.set_placeholder_text("Escribe ID, proyecto o descripción y pulsa Enter...")
+        self.search_entry.connect("activate", self._on_search_activated)
         search_box.pack_start(self.search_entry, True, True, 0)
+
+        btn_search = Gtk.Button(label="Buscar")
+        btn_search.connect("clicked", self._on_search_activated)
+        search_box.pack_start(btn_search, False, False, 0)
         content.pack_start(search_box, False, False, 0)
 
-        label = Gtk.Label(label="<b>Selecciona una issue:</b>", use_markup=True)
-        label.set_halign(Gtk.Align.START)
-        content.pack_start(label, False, False, 0)
+        # Filter options
+        filters_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        
+        # Search mode
+        mode_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        mode_label = Gtk.Label(label="Modo:")
+        mode_box.pack_start(mode_label, False, False, 0)
+        self.mode_combo = Gtk.ComboBoxText()
+        self.mode_combo.append_text("Solo mis tareas pendientes")
+        self.mode_combo.append_text("También tareas generales")
+        self.mode_combo.set_active(0)
+        self.mode_combo.connect("changed", self._on_search_activated)
+        mode_box.pack_start(self.mode_combo, False, False, 0)
+        filters_box.pack_start(mode_box, False, False, 0)
 
+        # Include resolved checkbox
+        self.chk_resolved = Gtk.CheckButton(label="Incluir completadas")
+        self.chk_resolved.connect("toggled", self._on_search_activated)
+        filters_box.pack_start(self.chk_resolved, False, False, 0)
+
+        content.pack_start(filters_box, False, False, 0)
+
+        # Results label
+        self.results_label = Gtk.Label(label="<i>Cargando tareas...</i>", use_markup=True)
+        self.results_label.set_halign(Gtk.Align.START)
+        content.pack_start(self.results_label, False, False, 0)
+
+        # List
         self.list_box = Gtk.ListBox()
         self.list_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_vexpand(True)
         scrolled.add(self.list_box)
         content.pack_start(scrolled, True, True, 0)
-
-        self._populate_issues(issues, current_issue_id)
 
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         btn_box.set_halign(Gtk.Align.END)
@@ -320,36 +347,78 @@ class YouTrackLinkDialog(Gtk.Dialog):
         content.pack_start(btn_box, False, False, 0)
         content.show_all()
 
-    def _on_search_changed(self, entry):
-        text = entry.get_text().strip().lower()
-        if text:
-            filtered = [
-                issue for issue in self.issues
-                if text in issue.id_readable.lower() or text in issue.summary.lower()
-            ]
-        else:
-            filtered = self.issues
-        self._clear_and_populate(filtered, self.current_issue_id)
+        # Load initial data
+        self._perform_search("")
 
-    def _clear_and_populate(self, issues: list, current_issue_id: Optional[str]):
+    def _on_search_activated(self, _widget=None):
+        text = self.search_entry.get_text().strip()
+        self._perform_search(text)
+
+    def _perform_search(self, text: str):
+        """Execute search against YouTrack API."""
+        try:
+            mode = self.mode_combo.get_active()
+            include_resolved = self.chk_resolved.get_active()
+
+            if mode == 0:
+                # Solo mis tareas
+                issues = self.client.search_my_open_tasks(text)
+            else:
+                # Global (también tareas generales)
+                issues = self.client.search_global_open_tasks(text)
+
+            # Filter out resolved unless checkbox is active
+            if not include_resolved:
+                issues = [i for i in issues if not i.is_resolved]
+
+            self.results_label.set_text(f"<i>{len(issues)} tarea(s) encontrada(s)</i>")
+            self.results_label.set_use_markup(True)
+            self._clear_and_populate(issues)
+        except YouTrackError as e:
+            self.results_label.set_text(f"<span color='red'>Error: {e}</span>")
+            self.results_label.set_use_markup(True)
+            self._clear_and_populate([])
+        except Exception as e:
+            self.results_label.set_text(f"<span color='red'>Error inesperado: {e}</span>")
+            self.results_label.set_use_markup(True)
+            self._clear_and_populate([])
+
+    def _clear_and_populate(self, issues: list):
         for child in self.list_box.get_children():
             self.list_box.remove(child)
-        self._populate_issues(issues, current_issue_id)
+        self._populate_issues(issues)
         self.list_box.show_all()
 
-    def _populate_issues(self, issues: list, current_issue_id: Optional[str]):
+    def _populate_issues(self, issues: list):
         for issue in issues:
             row = Gtk.ListBoxRow()
-            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            box.set_border_width(6)
-            lbl = Gtk.Label(label=f"<b>{issue.id_readable}</b>  {issue.summary}", use_markup=True)
-            lbl.set_halign(Gtk.Align.START)
-            lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
-            box.pack_start(lbl, True, True, 0)
-            row.add(box)
+            vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            vbox.set_border_width(6)
+
+            # Main line: ID + summary
+            lbl_main = Gtk.Label(label=f"<b>{issue.id_readable}</b>  {issue.summary}", use_markup=True)
+            lbl_main.set_halign(Gtk.Align.START)
+            lbl_main.set_xalign(0)
+            vbox.pack_start(lbl_main, False, False, 0)
+
+            # Details line: state, assignee, project
+            details_parts = []
+            if issue.state_name:
+                details_parts.append(f"Estado: {issue.state_name}")
+            if issue.assignee_name:
+                details_parts.append(f"Asignado: {issue.assignee_name}")
+            if issue.project_short_name:
+                details_parts.append(f"Proyecto: {issue.project_short_name}")
+            if details_parts:
+                lbl_details = Gtk.Label(label=f"<small>{' | '.join(details_parts)}</small>", use_markup=True)
+                lbl_details.set_halign(Gtk.Align.START)
+                lbl_details.set_xalign(0)
+                vbox.pack_start(lbl_details, False, False, 0)
+
+            row.add(vbox)
             row.issue = issue
             self.list_box.add(row)
-            if issue.id == current_issue_id:
+            if issue.id == self.current_issue_id:
                 self.list_box.select_row(row)
 
     def _on_link(self, _):
@@ -722,25 +791,23 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
     def _on_youtrack_link(self, entry_id: int):
         """Open dialog to link entry to a YouTrack issue."""
         if YouTrackClient is None:
+            self._show_error_dialog("Integración con YouTrack no disponible.")
             return
-        try:
-            client = YouTrackClient(self.app.config.youtrack_url, self.app.config.youtrack_token)
-            issues = client.get_my_open_issues()
-        except YouTrackError as e:
-            self._show_error_dialog(f"Error de YouTrack: {e}")
-            return
-        except Exception as e:
-            self._show_error_dialog(f"Error inesperado: {e}")
+        
+        if not self.app.config.youtrack_url or not self.app.config.youtrack_token:
+            self._show_error_dialog("Configura YouTrack URL y Token en Configuración primero.")
             return
 
-        if not issues:
-            self._show_error_dialog("No se encontraron issues abiertas asignadas a ti.")
+        try:
+            client = YouTrackClient(self.app.config.youtrack_url, self.app.config.youtrack_token)
+        except Exception as e:
+            self._show_error_dialog(f"Error al crear cliente YouTrack: {e}")
             return
 
         entry = next((e for e in self.app.entries if e.id == entry_id), None)
         current_issue_id = entry.youtrack_issue_id if entry else None
 
-        dialog = YouTrackLinkDialog(self, issues, current_issue_id)
+        dialog = YouTrackLinkDialog(self, client, current_issue_id)
         dialog.run()
         if dialog.selected_issue:
             try:
