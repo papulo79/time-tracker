@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""Main GTK3 application for TimeTracker with system tray support."""
+
+import os
+import sys
+from datetime import datetime
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Notify", "0.7")
+from gi.repository import Gtk, Gdk, GLib, Notify
+
+from db import Database, Entry, DatabaseError
+from config import load_config, save_config, Config
+
+# Try to import AppIndicator, fallback gracefully if not available
+AppIndicator3 = None
+HAS_APPINDICATOR = False
+try:
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator3
+    HAS_APPINDICATOR = True
+except (ValueError, ImportError):
+    try:
+        gi.require_version("AppIndicator3", "0.1")
+        from gi.repository import AppIndicator3
+        HAS_APPINDICATOR = True
+    except (ValueError, ImportError):
+        HAS_APPINDICATOR = False
+
+
+class Debouncer:
+    def __init__(self, callback, delay_ms=500):
+        self.callback = callback
+        self.delay_ms = delay_ms
+        self._source_id = None
+
+    def call(self, *args, **kwargs):
+        self.cancel()
+        self._source_id = GLib.timeout_add(self.delay_ms, self._run, args, kwargs)
+
+    def cancel(self):
+        if self._source_id is not None:
+            GLib.source_remove(self._source_id)
+            self._source_id = None
+
+    def _run(self, args, kwargs):
+        self._source_id = None
+        self.callback(*args, **kwargs)
+        return False
+
+
+def _add_timestamp_to_note(note: str) -> str:
+    """Add current timestamp to each line of a note.
+    
+    If a line already starts with a timestamp [HH:MM], it's preserved.
+    Only adds timestamp to lines that don't have one.
+    """
+    if not note.strip():
+        return note
+    
+    now = datetime.now()
+    timestamp = now.strftime("%H:%M")
+    lines = note.split("\n")
+    result_lines = []
+    
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            result_lines.append(line)
+            continue
+        # Check if line already starts with [HH:MM] pattern
+        if stripped.startswith("[") and len(stripped) > 6 and stripped[6] == "]":
+            result_lines.append(line)
+        else:
+            result_lines.append(f"[{timestamp}] {stripped}")
+    
+    return "\n".join(result_lines)
+
+
+def _format_summary(entries: list[Entry]) -> str:
+    """Format entries into a human-readable summary string."""
+    today = datetime.now().strftime("%Y-%m-%d")
+    lines = [
+        "📊 RESUMEN DEL DÍA — TimeTracker",
+        f"Fecha: {today}",
+        "-" * 40,
+        "",
+    ]
+    for e in entries:
+        status = "[✅ Imputado]" if e.imputed else "[⏳ Pendiente]"
+        note = (e.note or "(sin nota)").strip()
+        lines.append(f"🕐 {e.hour_start} – {e.hour_end} {status}")
+        for note_line in note.split("\n"):
+            lines.append(note_line)
+        lines.append("")
+    return "\n".join(lines)
+
+
+class QuickNoteDialog(Gtk.Dialog):
+    def __init__(self, parent, hour_start: str, hour_end: str, existing_note: str = ""):
+        super().__init__(title="Anotar entrada", transient_for=parent, flags=Gtk.DialogFlags.MODAL)
+        self.set_default_size(400, 200)
+
+        self.hour_start = hour_start
+        self.hour_end = hour_end
+        self.saved = False
+        self.imputed = False
+
+        content = self.get_content_area()
+        content.set_spacing(12)
+        content.set_border_width(12)
+
+        label = Gtk.Label(label=f"<b>{hour_start} – {hour_end}</b>", use_markup=True)
+        label.set_halign(Gtk.Align.START)
+        content.pack_start(label, False, False, 0)
+
+        self.text_view = Gtk.TextView()
+        self.text_view.set_wrap_mode(Gtk.WrapMode.WORD)
+        self.text_view.get_buffer().set_text(existing_note)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.add(self.text_view)
+        scrolled.set_vexpand(True)
+        content.pack_start(scrolled, True, True, 0)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.set_halign(Gtk.Align.END)
+
+        btn_close = Gtk.Button(label="Cerrar")
+        btn_close.connect("clicked", lambda _: self.close())
+        box.pack_start(btn_close, False, False, 0)
+
+        btn_save = Gtk.Button(label="💾 Guardar")
+        btn_save.connect("clicked", lambda _: self._save(imputed=False))
+        box.pack_start(btn_save, False, False, 0)
+
+        btn_save_imputed = Gtk.Button(label="✅ Guardar + Imputado")
+        btn_save_imputed.get_style_context().add_class("suggested-action")
+        btn_save_imputed.connect("clicked", lambda _: self._save(imputed=True))
+        box.pack_start(btn_save_imputed, False, False, 0)
+
+        content.pack_start(box, False, False, 0)
+        content.show_all()
+
+    def get_text(self) -> str:
+        buffer = self.text_view.get_buffer()
+        start = buffer.get_start_iter()
+        end = buffer.get_end_iter()
+        return buffer.get_text(start, end, False)
+
+    def _save(self, imputed: bool):
+        self.saved = True
+        self.imputed = imputed
+        # Add timestamps to note lines
+        buffer = self.text_view.get_buffer()
+        start = buffer.get_start_iter()
+        end = buffer.get_end_iter()
+        current_text = buffer.get_text(start, end, False)
+        new_text = _add_timestamp_to_note(current_text)
+        buffer.set_text(new_text)
+        self.close()
+
+
+class SettingsDialog(Gtk.Dialog):
+    def __init__(self, parent, config: Config):
+        super().__init__(title="Configuración", transient_for=parent, flags=Gtk.DialogFlags.MODAL)
+        self.set_default_size(400, 450)
+        self.config = config
+
+        content = self.get_content_area()
+        content.set_spacing(12)
+        content.set_border_width(12)
+
+        grid = Gtk.Grid()
+        grid.set_row_spacing(8)
+        grid.set_column_spacing(12)
+        grid.set_column_homogeneous(False)
+
+        row = 0
+        for label_text, widget in [
+            ("Intervalo (min):", self._spin("interval_minutes", 15, 240, 15)),
+            ("Inicio jornada:", self._entry("workday_start")),
+            ("Fin jornada:", self._entry("workday_end")),
+            ("Sonido:", self._switch("sound_enabled")),
+            ("Omitir fines de semana:", self._switch("skip_weekends")),
+            ("Minimizar a bandeja:", self._switch("minimize_to_tray")),
+        ]:
+            label = Gtk.Label(label=label_text)
+            label.set_halign(Gtk.Align.END)
+            grid.attach(label, 0, row, 1, 1)
+            grid.attach(widget, 1, row, 1, 1)
+            row += 1
+
+        # Work days checkboxes
+        days_label = Gtk.Label(label="Días laborables:")
+        days_label.set_halign(Gtk.Align.END)
+        days_label.set_valign(Gtk.Align.START)
+        grid.attach(days_label, 0, row, 1, 1)
+
+        self.day_checks = {}
+        days_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        all_days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+        day_names = {
+            "monday": "Lunes",
+            "tuesday": "Martes",
+            "wednesday": "Miércoles",
+            "thursday": "Jueves",
+            "friday": "Viernes",
+            "saturday": "Sábado",
+            "sunday": "Domingo",
+        }
+        for day in all_days:
+            chk = Gtk.CheckButton(label=day_names[day])
+            chk.set_active(day in self.config.work_days)
+            self.day_checks[day] = chk
+            days_box.pack_start(chk, False, False, 0)
+        grid.attach(days_box, 1, row, 1, 1)
+        row += 1
+
+        content.pack_start(grid, True, True, 0)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_box.set_halign(Gtk.Align.END)
+        btn_save = Gtk.Button(label="Guardar")
+        btn_save.get_style_context().add_class("suggested-action")
+        btn_save.connect("clicked", self.on_save)
+        btn_box.pack_start(btn_save, False, False, 0)
+        content.pack_start(btn_box, False, False, 0)
+        content.show_all()
+
+    def _spin(self, attr: str, min_v: int, max_v: int, step: int):
+        adj = Gtk.Adjustment(value=getattr(self.config, attr), lower=min_v, upper=max_v, step_increment=step)
+        spin = Gtk.SpinButton(adjustment=adj, climb_rate=1, digits=0)
+        spin.connect("value-changed", lambda s: setattr(self.config, attr, int(s.get_value())))
+        return spin
+
+    def _entry(self, attr: str):
+        entry = Gtk.Entry(text=getattr(self.config, attr))
+        entry.connect("changed", lambda e: setattr(self.config, attr, e.get_text()))
+        return entry
+
+    def _switch(self, attr: str):
+        switch = Gtk.Switch(active=getattr(self.config, attr))
+        switch.set_halign(Gtk.Align.START)
+        switch.connect("state-set", lambda _s, state: setattr(self.config, attr, state) or False)
+        return switch
+
+    def on_save(self, _):
+        self.config.work_days = [d for d, chk in self.day_checks.items() if chk.get_active()]
+        save_config(self.config)
+        self.close()
+
+
+class TimeTrackerWindow(Gtk.ApplicationWindow):
+    """Main application window."""
+
+    def __init__(self, app):
+        super().__init__(application=app, title="TimeTracker")
+        self.app = app
+        self.set_default_size(700, 600)
+
+        # Connect close button to hide instead of destroy
+        self.connect("delete-event", self._on_delete_event)
+
+        self._build_ui()
+        self.load_entries()
+
+    def _on_delete_event(self, widget, event):
+        """Hide window instead of destroying it."""
+        if getattr(self.app.config, "minimize_to_tray", True) and HAS_APPINDICATOR:
+            self.hide()
+            return True  # Stop propagation, don't destroy
+        return False  # Allow destroy
+
+    def _build_ui(self):
+        """Build the user interface."""
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        vbox.set_border_width(12)
+
+        self._build_header(vbox)
+        self._build_summary(vbox)
+        self._build_entries_list(vbox)
+        self._build_buttons(vbox)
+
+        self.add(vbox)
+        self.show_all()
+
+    def _build_header(self, parent):
+        """Build the date header."""
+        today = datetime.now()
+        days = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"]
+        months = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+        date_str = f"{days[today.weekday()]} {today.day} de {months[today.month - 1]}"
+        header = Gtk.Label(label=f"<big><b>📅 {date_str}</b></big>", use_markup=True)
+        header.set_halign(Gtk.Align.START)
+        parent.pack_start(header, False, False, 0)
+
+    def _build_summary(self, parent):
+        """Build the summary label."""
+        self.summary_label = Gtk.Label(label="")
+        self.summary_label.set_halign(Gtk.Align.START)
+        parent.pack_start(self.summary_label, False, False, 0)
+
+    def _build_entries_list(self, parent):
+        """Build the scrollable entries list."""
+        self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        scrolled.add(self.list_box)
+        parent.pack_start(scrolled, True, True, 0)
+
+    def _build_buttons(self, parent):
+        """Build the action buttons."""
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_box.set_halign(Gtk.Align.END)
+
+        btn_add = Gtk.Button(label="➕ Añadir entrada manual")
+        btn_add.connect("clicked", self._on_add_manual)
+        btn_box.pack_start(btn_add, False, False, 0)
+
+        btn_copy = Gtk.Button(label="📋 Copiar resumen")
+        btn_copy.connect("clicked", self._on_copy_summary)
+        btn_box.pack_start(btn_copy, False, False, 0)
+
+        btn_settings = Gtk.Button(label="⚙️ Configuración")
+        btn_settings.connect("clicked", self._on_settings)
+        btn_box.pack_start(btn_settings, False, False, 0)
+
+        parent.pack_start(btn_box, False, False, 0)
+
+    def load_entries(self):
+        """Load and display entries for today."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        try:
+            self.app.entries = self.app.db.get_entries_for_date(today)
+        except DatabaseError as e:
+            print(f"Failed to load entries: {e}", file=sys.stderr)
+            self.app.entries = []
+
+        # Clear existing rows and cancel pending debouncers
+        for child in self.list_box.get_children():
+            self.list_box.remove(child)
+        self.app.entry_rows.clear()
+        for debouncer in self.app.debouncers.values():
+            debouncer.cancel()
+        self.app.debouncers.clear()
+
+        for entry in self.app.entries:
+            row = self._create_entry_row(entry)
+            self.list_box.pack_start(row, False, False, 0)
+
+        self.list_box.show_all()
+        self._update_summary()
+
+    def _create_entry_row(self, entry: Entry) -> Gtk.Box:
+        """Create a row widget for a single entry."""
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.set_margin_top(4)
+        box.set_margin_bottom(4)
+
+        time_label = Gtk.Label(label=f"<b>{entry.hour_start} – {entry.hour_end}</b>", use_markup=True)
+        time_label.set_width_chars(14)
+        box.pack_start(time_label, False, False, 0)
+
+        entry_text = entry.note or ""
+        text_view = Gtk.TextView()
+        text_view.set_wrap_mode(Gtk.WrapMode.WORD)
+        text_view.get_buffer().set_text(entry_text)
+        text_view.set_hexpand(True)
+        text_view.set_vexpand(False)
+        # Calculate height based on number of lines (min 1, max 5 visible lines)
+        line_count = max(1, min(entry_text.count('\n') + 1, 5))
+        text_view.set_property("height-request", line_count * 24)
+        text_view.set_top_margin(4)
+        text_view.set_bottom_margin(4)
+        text_view.set_left_margin(6)
+        text_view.set_right_margin(6)
+        debouncer = Debouncer(lambda eid=entry.id, tv=text_view: self._save_note_from_textview(eid, tv))
+        text_view.get_buffer().connect("changed", lambda _b, d=debouncer: d.call())
+        # Ctrl+Enter forces immediate save
+        # Use connect_after so we run after TextView's internal handler
+        text_view.connect_after(
+            "key-press-event",
+            lambda _tv, event, eid=entry.id, db=debouncer: self._on_textview_key_press(event, eid, db),
+        )
+        box.pack_start(text_view, True, True, 0)
+
+        chk = Gtk.CheckButton(label="✓ Imputado")
+        chk.set_active(entry.imputed)
+        chk.connect("toggled", lambda c, eid=entry.id: self._on_imputed_toggled(eid, c.get_active()))
+        box.pack_start(chk, False, False, 0)
+
+        btn_del = Gtk.Button(label="🗑️")
+        btn_del.connect("clicked", lambda _b, eid=entry.id: self._confirm_delete(eid))
+        box.pack_start(btn_del, False, False, 0)
+
+        self.app.entry_rows[entry.id] = box
+        return box
+
+    def _get_text_view_text(self, text_view: Gtk.TextView) -> str:
+        """Extract text from a Gtk.TextView."""
+        buffer = text_view.get_buffer()
+        start = buffer.get_start_iter()
+        end = buffer.get_end_iter()
+        return buffer.get_text(start, end, False)
+
+    def _on_textview_key_press(self, event, entry_id: int, debouncer: Debouncer) -> bool:
+        """Handle Ctrl+Enter to force immediate save."""
+        # Check for Ctrl+Enter (Return or KP_Enter)
+        is_enter = event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter)
+        # Check for Control key - mask out other modifier bits
+        is_ctrl = bool(event.state & Gdk.ModifierType.CONTROL_MASK)
+        if is_enter and is_ctrl:
+            print(f"Ctrl+Enter detected for entry {entry_id}", file=sys.stderr)
+            # Cancel pending debounce and save immediately
+            debouncer.cancel()
+            # Find the text_view for this entry
+            text_view = None
+            for child in self.app.entry_rows[entry_id].get_children():
+                if isinstance(child, Gtk.TextView):
+                    text_view = child
+                    break
+            if text_view:
+                self._save_note_from_textview(entry_id, text_view)
+            return True  # Stop propagation
+        return False  # Let other handlers process
+
+    def _save_note_from_textview(self, entry_id: int, text_view: Gtk.TextView):
+        """Save note from TextView to database without rewriting the widget."""
+        buffer = text_view.get_buffer()
+        start = buffer.get_start_iter()
+        end = buffer.get_end_iter()
+        current_text = buffer.get_text(start, end, False)
+        
+        # Add timestamps to new lines that don't have them
+        note_with_timestamps = _add_timestamp_to_note(current_text)
+        
+        # Save to database (do NOT rewrite the TextView to preserve cursor position)
+        try:
+            self.app.db.update_note(entry_id, note_with_timestamps)
+        except DatabaseError as e:
+            print(f"Failed to save note: {e}", file=sys.stderr)
+            return
+        
+        for e in self.app.entries:
+            if e.id == entry_id:
+                e.note = note_with_timestamps
+                break
+        self._update_summary()
+
+    def _confirm_delete(self, entry_id: int):
+        """Show confirmation dialog before deleting."""
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.YES_NO,
+            text="¿Eliminar esta entrada?",
+        )
+        response = dialog.run()
+        dialog.destroy()
+
+        if response == Gtk.ResponseType.YES:
+            try:
+                self.app.db.delete_entry(entry_id)
+                self.load_entries()
+            except DatabaseError as e:
+                print(f"Failed to delete entry: {e}", file=sys.stderr)
+
+    def _update_summary(self):
+        """Update summary label."""
+        total = len(self.app.entries)
+        imputed = sum(1 for e in self.app.entries if e.imputed)
+        pending = total - imputed
+        self.summary_label.set_text(f"Total: {total} | ✅ Imputadas: {imputed} | ⏳ Pendientes: {pending}")
+
+    def _on_imputed_toggled(self, entry_id: int, imputed: bool):
+        """Handle imputed checkbox toggle."""
+        try:
+            self.app.db.update_imputed(entry_id, imputed)
+        except DatabaseError as e:
+            print(f"Failed to update imputed status: {e}", file=sys.stderr)
+            return
+        for e in self.app.entries:
+            if e.id == entry_id:
+                e.imputed = imputed
+                break
+        self._update_summary()
+
+    def _on_add_manual(self, _button):
+        """Handle add manual entry button."""
+        now = datetime.now()
+        hour = now.hour
+        hour_start = f"{hour:02d}:00"
+        hour_end = f"{(hour + 1) % 24:02d}:00"
+
+        today = now.strftime("%Y-%m-%d")
+        try:
+            existing = self.app.db.get_entry_for_interval(today, hour_start, hour_end)
+        except DatabaseError as e:
+            print(f"Failed to get entry: {e}", file=sys.stderr)
+            existing = None
+        existing_note = existing.note if existing else ""
+
+        dialog = QuickNoteDialog(self, hour_start, hour_end, existing_note)
+        dialog.run()
+        if dialog.saved:
+            text = dialog.get_text()
+            try:
+                if existing:
+                    self.app.db.update_note(existing.id, text)
+                    self.app.db.update_imputed(existing.id, dialog.imputed)
+                else:
+                    self.app.db.create_entry(today, hour_start, hour_end, note=text, imputed=dialog.imputed)
+                self.load_entries()
+            except DatabaseError as e:
+                print(f"Failed to save manual entry: {e}", file=sys.stderr)
+        dialog.destroy()
+
+    def _on_copy_summary(self, _button):
+        """Copy daily summary to clipboard."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        try:
+            entries = self.app.db.get_entries_for_date(today)
+        except DatabaseError as e:
+            print(f"Failed to get entries for summary: {e}", file=sys.stderr)
+            return
+        
+        summary = _format_summary(entries)
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(summary, -1)
+
+        self.summary_label.set_text(f"{self.summary_label.get_text()}  |  📋 Resumen copiado!")
+        GLib.timeout_add(2000, self._update_summary)
+
+    def _on_settings(self, _button):
+        """Open settings dialog."""
+        dialog = SettingsDialog(self, self.app.config)
+        dialog.run()
+        dialog.destroy()
+
+
+class TimeTrackerApp(Gtk.Application):
+    """Main application class."""
+
+    def __init__(self):
+        super().__init__(application_id="com.bitmachin.timetracker")
+        self.db = Database()
+        self.config = load_config()
+        self.entries: list[Entry] = []
+        self.entry_rows: dict[int, Gtk.Box] = {}
+        self.debouncers: dict[int, Debouncer] = {}
+        self.indicator = None
+        self._window = None
+
+    def do_startup(self):
+        """Called once at application startup."""
+        Gtk.Application.do_startup(self)
+        Notify.init("TimeTracker")
+        self._setup_indicator()
+
+    def do_activate(self):
+        """Called when the application is activated."""
+        if self._window is None:
+            self._window = TimeTrackerWindow(self)
+        else:
+            # Window exists, just reload entries and show it
+            self._window.load_entries()
+
+        # Force window to front even if hidden/minimized
+        self._window.present()
+        self._window.show()
+        self._window.deiconify()
+        self._window.grab_focus()
+
+    def _setup_indicator(self):
+        """Create system tray icon using AppIndicator."""
+        if not HAS_APPINDICATOR:
+            return
+
+        self.indicator = AppIndicator3.Indicator.new(
+            "timetracker",
+            "appointment-soon",
+            AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
+        )
+        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+        self.indicator.set_title("TimeTracker")
+
+        menu = self._build_tray_menu()
+        self.indicator.set_menu(menu)
+
+    def _build_tray_menu(self):
+        """Build the tray icon context menu."""
+        menu = Gtk.Menu()
+
+        item_open = Gtk.MenuItem(label="Abrir TimeTracker")
+        item_open.connect("activate", lambda _item: self.do_activate())
+        menu.append(item_open)
+
+        item_copy = Gtk.MenuItem(label="📋 Copiar resumen del día")
+        item_copy.connect("activate", self._on_tray_copy)
+        menu.append(item_copy)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        item_quit = Gtk.MenuItem(label="Salir")
+        item_quit.connect("activate", lambda _item: self.quit())
+        menu.append(item_quit)
+
+        menu.show_all()
+        return menu
+
+    def _on_tray_copy(self, _item):
+        """Copy summary from tray menu."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        try:
+            entries = self.db.get_entries_for_date(today)
+        except DatabaseError as e:
+            print(f"Failed to get entries for tray summary: {e}", file=sys.stderr)
+            return
+        
+        summary = _format_summary(entries)
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        clipboard.set_text(summary, -1)
+
+
+def main():
+    app = TimeTrackerApp()
+    app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    main()

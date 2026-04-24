@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=TimeTracker
+Comment=Recordatorio de imputación horaria
+Exec=/usr/local/bin/timetracker
+Icon=appointment-soon
+Type=Application
+Terminal=false
+Categories=Office;ProjectManagement;
