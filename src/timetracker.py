@@ -669,8 +669,6 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         text_view.set_property("height-request", line_count * 22)
         text_view.set_top_margin(2)
         text_view.set_bottom_margin(2)
-        text_view.set_left_margin(4)
-        text_view.set_right_margin(4)
 
         if annotation:
             debouncer = Debouncer(
