@@ -4,6 +4,7 @@
 import os
 import sys
 from datetime import datetime
+from typing import Optional
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
