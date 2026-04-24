@@ -594,20 +594,11 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         main_box.set_margin_top(6)
         main_box.set_margin_bottom(6)
-        main_box.set_margin_left(8)
-        main_box.set_margin_right(8)
-
-        # Style frame
-        frame = Gtk.Frame()
-        frame.add(main_box)
-        frame.set_shadow_type(Gtk.ShadowType.IN)
 
         # Header row with time and action buttons
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         header.set_margin_top(6)
         header.set_margin_bottom(4)
-        header.set_margin_left(8)
-        header.set_margin_right(8)
 
         time_label = Gtk.Label(label=f"<big><b>{entry.hour_start} – {entry.hour_end}</b></big>", use_markup=True)
         time_label.set_width_chars(14)
@@ -644,8 +635,6 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
 
         # Annotations container
         annotations_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        annotations_box.set_margin_left(12)
-        annotations_box.set_margin_right(8)
         annotations_box.set_margin_bottom(6)
         main_box.pack_start(annotations_box, False, False, 0)
 
