@@ -318,7 +318,7 @@ class YouTrackLinkDialog(Gtk.Dialog):
             lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
             box.pack_start(lbl, True, True, 0)
             row.add(box)
-            row.set_data("issue", issue)
+            row.issue = issue
             self.list_box.add(row)
             if issue.id == current_issue_id:
                 self.list_box.select_row(row)
@@ -326,7 +326,7 @@ class YouTrackLinkDialog(Gtk.Dialog):
     def _on_link(self, _):
         row = self.list_box.get_selected_row()
         if row:
-            self.selected_issue = row.get_data("issue")
+            self.selected_issue = row.issue
         self.close()
 
 
