@@ -590,185 +590,165 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
 
     def _create_entry_row(self, entry: Entry) -> Gtk.Box:
         """Create a clean, modern row widget for a single entry with annotations."""
-        # Main container with card-like appearance using Frame
         frame = Gtk.Frame()
         frame.set_shadow_type(Gtk.ShadowType.ETCHED_IN)
-        
+
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         frame.add(main_box)
-        
+
+        # Calculate total duration for this interval
+        total_duration = self._calculate_interval_duration(entry.hour_start, entry.hour_end)
+        duration_text = format_duration(total_duration) if format_duration else f"{total_duration}m"
+
         # === HEADER ===
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         header.set_margin_top(8)
         header.set_margin_bottom(6)
         header.set_margin_start(12)
         header.set_margin_end(12)
-        
-        # Time label - bold and prominent
+
+        # Time label
         time_label = Gtk.Label(
             label=f"<span font_weight='bold' size='large'>{entry.hour_start} – {entry.hour_end}</span>",
             use_markup=True
         )
         time_label.set_halign(Gtk.Align.START)
         header.pack_start(time_label, False, False, 0)
-        
-        # Spacer pushes buttons to the right
+
+        # Total duration label
+        dur_label = Gtk.Label(label=f"⏱ {duration_text}")
+        dur_label.set_halign(Gtk.Align.START)
+        header.pack_start(dur_label, False, False, 0)
+
+        # Spacer
         header.pack_start(Gtk.Label(label=""), True, True, 0)
-        
-        # Compact action buttons
+
+        # Action buttons - compact, all on the right
         btn_add = Gtk.Button.new_from_icon_name("list-add", Gtk.IconSize.SMALL_TOOLBAR)
         btn_add.set_tooltip_text("Añadir anotación")
         btn_add.connect("clicked", lambda _b, eid=entry.id: self._on_add_annotation(eid))
         header.pack_start(btn_add, False, False, 0)
-        
-        # YouTrack bulk button - only if config is set
-        has_yt = YouTrackClient is not None
-        if has_yt and self.app.config.youtrack_url and self.app.config.youtrack_token:
-            btn_yt = Gtk.Button.new_from_icon_name("emblem-shared", Gtk.IconSize.SMALL_TOOLBAR)
-            btn_yt.set_tooltip_text("Imputar todo a YouTrack")
-            btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_bulk_impute(eid))
-            header.pack_start(btn_yt, False, False, 0)
-        
+
         # Delete entry
         btn_del = Gtk.Button.new_from_icon_name("user-trash", Gtk.IconSize.SMALL_TOOLBAR)
         btn_del.set_tooltip_text("Eliminar entrada")
         btn_del.connect("clicked", lambda _b, eid=entry.id: self._confirm_delete(eid))
         header.pack_start(btn_del, False, False, 0)
-        
+
         main_box.pack_start(header, False, False, 0)
-        
+
         # === ANNOTATIONS ===
-        annotations_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        annotations_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         annotations_box.set_margin_start(16)
         annotations_box.set_margin_end(12)
-        annotations_box.set_margin_bottom(10)
-        
+        annotations_box.set_margin_bottom(8)
+
         if entry.annotations:
             for annotation in entry.annotations:
-                annot_widget = self._create_annotation_card(entry, annotation)
+                annot_widget = self._create_annotation_row_compact(entry, annotation)
                 annotations_box.pack_start(annot_widget, False, False, 0)
         elif entry.note:
-            # Legacy: show note as single annotation
-            annot_widget = self._create_annotation_card(entry, None, legacy_note=entry.note)
+            annot_widget = self._create_annotation_row_compact(entry, None, legacy_note=entry.note)
             annotations_box.pack_start(annot_widget, False, False, 0)
         else:
-            # Empty state
             empty_label = Gtk.Label(label="<i>Sin anotaciones</i>", use_markup=True)
             empty_label.set_halign(Gtk.Align.START)
-            empty_label.set_margin_start(4)
             annotations_box.pack_start(empty_label, False, False, 0)
-        
+
         main_box.pack_start(annotations_box, False, False, 0)
-        
+
         self.app.entry_rows[entry.id] = main_box
         return frame
 
-    def _create_annotation_card(self, entry: Entry, annotation, legacy_note: str = None) -> Gtk.Widget:
-        """Create a clean card for a single annotation."""
-        # Vertical layout: note on top, controls below
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        card.set_margin_top(4)
-        card.set_margin_bottom(4)
-        
-        # === TOP ROW: Note text + delete ===
-        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        
+    def _calculate_interval_duration(self, hour_start: str, hour_end: str) -> int:
+        """Calculate duration in minutes between two times."""
+        try:
+            sh, sm = map(int, hour_start.split(":"))
+            eh, em = map(int, hour_end.split(":"))
+            duration = (eh * 60 + em) - (sh * 60 + sm)
+            if duration <= 0:
+                duration += 24 * 60
+            return duration
+        except (ValueError, AttributeError):
+            return 60
+
+    def _create_annotation_row_compact(self, entry: Entry, annotation, legacy_note: str = None) -> Gtk.Widget:
+        """Create a compact horizontal row for a single annotation."""
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        row.set_margin_top(3)
+        row.set_margin_bottom(3)
+
         note_text = annotation.note if annotation else legacy_note or ""
-        
-        # Editable text
+
+        # Editable text (takes most space)
         text_view = Gtk.TextView()
         text_view.set_wrap_mode(Gtk.WrapMode.WORD)
         text_view.get_buffer().set_text(note_text)
         text_view.set_hexpand(True)
         text_view.set_vexpand(False)
-        text_view.set_property("height-request", 48)
-        
-        # Style
-        text_view.override_background_color(Gtk.StateFlags.NORMAL, Gdk.RGBA(0.97, 0.97, 0.97, 1.0))
-        
+        text_view.set_property("height-request", 36)
+
         if annotation:
             debouncer = Debouncer(
                 lambda aid=annotation.id, tv=text_view: self._save_annotation_note(aid, tv)
             )
             text_view.get_buffer().connect("changed", lambda _b, d=debouncer: d.call())
-        
-        top_row.pack_start(text_view, True, True, 0)
-        
-        # Delete button (small)
-        if annotation:
-            btn_del = Gtk.Button.new_from_icon_name("window-close", Gtk.IconSize.MENU)
-            btn_del.set_relief(Gtk.ReliefStyle.NONE)
-            btn_del.set_tooltip_text("Eliminar")
-            btn_del.connect("clicked", lambda _b, aid=annotation.id: self._confirm_delete_annotation(aid))
-            top_row.pack_start(btn_del, False, False, 0)
-        
-        card.pack_start(top_row, False, False, 0)
-        
-        # === BOTTOM ROW: Duration + YouTrack + Imputed ===
-        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        controls.set_margin_top(2)
-        controls.set_margin_start(4)
-        
-        # Duration
+
+        row.pack_start(text_view, True, True, 0)
+
+        # Controls box (compact, right-aligned)
+        controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+
+        # Duration entry (compact)
         dur_entry = Gtk.Entry()
-        dur_entry.set_width_chars(7)
-        dur_entry.set_placeholder_text("Ej: 30m")
-        dur_entry.set_tooltip_text("Duración (ej: 1h, 30m, 1h30m)")
-        
+        dur_entry.set_width_chars(5)
+        dur_entry.set_placeholder_text("30m")
+        dur_entry.set_tooltip_text("Duración")
         if annotation and annotation.duration_minutes > 0:
             dur_entry.set_text(format_duration(annotation.duration_minutes) if format_duration else f"{annotation.duration_minutes}m")
-        
         if annotation:
             dur_entry.connect("changed", lambda e, aid=annotation.id: self._on_duration_changed(aid, e.get_text()))
-        
-        controls.pack_start(Gtk.Label(label="⏱️"), False, False, 0)
         controls.pack_start(dur_entry, False, False, 0)
-        
-        # Spacer
-        controls.pack_start(Gtk.Label(label=""), True, True, 0)
-        
-        # YouTrack issue indicator + button
+
+        # YouTrack button
         has_yt = YouTrackClient is not None
         if has_yt and self.app.config.youtrack_url and self.app.config.youtrack_token:
             yt_id = annotation.youtrack_issue_id if annotation else entry.youtrack_issue_id
-            
             if yt_id:
-                # Show issue ID and log button
-                yt_label = Gtk.Label(label=f"<small><b>{yt_id}</b></small>", use_markup=True)
-                yt_label.set_tooltip_text("Issue vinculada")
-                controls.pack_start(yt_label, False, False, 0)
-                
-                btn_log = Gtk.Button.new_from_icon_name("document-send", Gtk.IconSize.MENU)
-                btn_log.set_tooltip_text(f"Imputar a {yt_id}")
+                btn_yt = Gtk.Button.new_from_icon_name("document-send", Gtk.IconSize.MENU)
+                btn_yt.set_tooltip_text(f"Imputar a {yt_id}")
                 if annotation:
-                    btn_log.connect("clicked", lambda _b, aid=annotation.id: self._on_annotation_youtrack_log(aid))
+                    btn_yt.connect("clicked", lambda _b, aid=annotation.id: self._on_annotation_youtrack_log(aid))
                 else:
-                    btn_log.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_log_time(eid))
-                controls.pack_start(btn_log, False, False, 0)
+                    btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_log_time(eid))
             else:
-                # Link button
-                btn_link = Gtk.Button.new_from_icon_name("insert-link", Gtk.IconSize.MENU)
-                btn_link.set_tooltip_text("Vincular con YouTrack")
+                btn_yt = Gtk.Button.new_from_icon_name("insert-link", Gtk.IconSize.MENU)
+                btn_yt.set_tooltip_text("Vincular con YouTrack")
                 if annotation:
-                    btn_link.connect("clicked", lambda _b, aid=annotation.id: self._on_annotation_youtrack_link(aid))
+                    btn_yt.connect("clicked", lambda _b, aid=annotation.id: self._on_annotation_youtrack_link(aid))
                 else:
-                    btn_link.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_link(eid))
-                controls.pack_start(btn_link, False, False, 0)
-        
-        # Imputed checkbox with label
-        chk_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+                    btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_link(eid))
+            controls.pack_start(btn_yt, False, False, 0)
+
+        # Imputed checkbox (compact, no label)
         chk = Gtk.CheckButton()
         chk.set_active(annotation.imputed if annotation else False)
-        chk.set_tooltip_text("Marcar como imputado")
+        chk.set_tooltip_text("Imputado")
         if annotation:
             chk.connect("toggled", lambda c, aid=annotation.id: self._on_annotation_imputed(aid, c.get_active()))
-        chk_box.pack_start(chk, False, False, 0)
-        chk_box.pack_start(Gtk.Label(label="<small>Imputado</small>", use_markup=True), False, False, 0)
-        controls.pack_start(chk_box, False, False, 0)
-        
-        card.pack_start(controls, False, False, 0)
-        
-        return card
+        controls.pack_start(chk, False, False, 0)
+
+        # Delete button
+        if annotation:
+            btn_del = Gtk.Button.new_from_icon_name("window-close", Gtk.IconSize.MENU)
+            btn_del.set_relief(Gtk.ReliefStyle.NONE)
+            btn_del.set_tooltip_text("Eliminar anotación")
+            btn_del.connect("clicked", lambda _b, aid=annotation.id: self._confirm_delete_annotation(aid))
+            controls.pack_start(btn_del, False, False, 0)
+
+        row.pack_start(controls, False, False, 0)
+
+        return row
 
     def _on_add_annotation(self, entry_id: int):
         """Add a new annotation to an entry."""
