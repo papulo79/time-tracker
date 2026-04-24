@@ -222,6 +222,16 @@ class YouTrackClient:
             skip += top
 
         print(f"[YouTrack] Total issues fetched: {len(all_issues)}", file=sys.stderr)
+        
+        # Sort by id_readable for consistent UI ordering
+        def _sort_key(issue: YouTrackIssue):
+            # Extract numeric part from id_readable (e.g., "PR-52" -> ("PR", 52))
+            parts = issue.id_readable.split("-")
+            if len(parts) == 2 and parts[1].isdigit():
+                return (parts[0], int(parts[1]))
+            return (issue.id_readable, 0)
+        
+        all_issues.sort(key=_sort_key)
         return all_issues
 
     def get_my_open_tasks(self) -> List[YouTrackIssue]:

@@ -396,9 +396,12 @@ class YouTrackLinkDialog(Gtk.Dialog):
             vbox.set_border_width(6)
 
             # Main line: ID + summary
-            lbl_main = Gtk.Label(label=f"<b>{issue.id_readable}</b>  {issue.summary}", use_markup=True)
+            lbl_main = Gtk.Label()
+            lbl_main.set_markup(f"<b>{GLib.markup_escape_text(issue.id_readable)}</b>  {GLib.markup_escape_text(issue.summary)}")
             lbl_main.set_halign(Gtk.Align.START)
             lbl_main.set_xalign(0)
+            lbl_main.set_line_wrap(True)
+            lbl_main.set_line_wrap_mode(Gtk.WrapMode.WORD)
             vbox.pack_start(lbl_main, False, False, 0)
 
             # Details line: state, assignee, project
@@ -410,9 +413,12 @@ class YouTrackLinkDialog(Gtk.Dialog):
             if issue.project_short_name:
                 details_parts.append(f"Proyecto: {issue.project_short_name}")
             if details_parts:
-                lbl_details = Gtk.Label(label=f"<small>{' | '.join(details_parts)}</small>", use_markup=True)
+                lbl_details = Gtk.Label()
+                lbl_details.set_markup(f"<small>{GLib.markup_escape_text(' | '.join(details_parts))}</small>")
                 lbl_details.set_halign(Gtk.Align.START)
                 lbl_details.set_xalign(0)
+                lbl_details.set_line_wrap(True)
+                lbl_details.set_line_wrap_mode(Gtk.WrapMode.WORD)
                 vbox.pack_start(lbl_details, False, False, 0)
 
             row.add(vbox)
@@ -532,10 +538,20 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         parent.pack_start(header, False, False, 0)
 
     def _build_summary(self, parent):
-        """Build the summary label."""
+        """Build the summary label with show-imputed checkbox."""
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        
         self.summary_label = Gtk.Label(label="")
         self.summary_label.set_halign(Gtk.Align.START)
-        parent.pack_start(self.summary_label, False, False, 0)
+        box.pack_start(self.summary_label, True, True, 0)
+        
+        # Checkbox to show/hide fully imputed entries
+        self.chk_show_imputed = Gtk.CheckButton(label="Mostrar imputadas")
+        self.chk_show_imputed.set_active(False)
+        self.chk_show_imputed.connect("toggled", lambda _: self.load_entries())
+        box.pack_start(self.chk_show_imputed, False, False, 0)
+        
+        parent.pack_start(box, False, False, 0)
 
     def _build_entries_list(self, parent):
         """Build the scrollable entries list."""
@@ -564,6 +580,12 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
 
         parent.pack_start(btn_box, False, False, 0)
 
+    def _is_entry_fully_imputed(self, entry: Entry) -> bool:
+        """Check if all annotations in an entry are imputed (or entry itself if no annotations)."""
+        if entry.annotations:
+            return all(a.imputed for a in entry.annotations)
+        return entry.imputed
+
     def load_entries(self):
         """Load and display entries for today."""
         today = datetime.now().strftime("%Y-%m-%d")
@@ -581,7 +603,12 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
             debouncer.cancel()
         self.app.debouncers.clear()
 
+        # Filter: hide fully imputed entries unless checkbox is active
+        show_imputed = getattr(self, 'chk_show_imputed', None) and self.chk_show_imputed.get_active()
+        
         for entry in self.app.entries:
+            if not show_imputed and self._is_entry_fully_imputed(entry):
+                continue
             row = self._create_entry_row(entry)
             self.list_box.pack_start(row, False, False, 0)
 
@@ -596,8 +623,8 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         frame.add(main_box)
 
-        # Calculate total duration for this interval
-        total_duration = self._calculate_interval_duration(entry.hour_start, entry.hour_end)
+        # Calculate total duration from annotations (not interval)
+        total_duration = self._calculate_entry_duration(entry)
         duration_text = format_duration(total_duration) if format_duration else f"{total_duration}m"
 
         # === HEADER ===
@@ -607,33 +634,51 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         header.set_margin_start(12)
         header.set_margin_end(12)
 
-        # Time label
+        # Time label + duration entry (compact, together)
+        time_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        
         time_label = Gtk.Label(
             label=f"<span font_weight='bold' size='large'>{entry.hour_start} – {entry.hour_end}</span>",
             use_markup=True
         )
         time_label.set_halign(Gtk.Align.START)
-        header.pack_start(time_label, False, False, 0)
+        time_box.pack_start(time_label, False, False, 0)
 
-        # Total duration label
-        dur_label = Gtk.Label(label=f"⏱ {duration_text}")
-        dur_label.set_halign(Gtk.Align.START)
-        header.pack_start(dur_label, False, False, 0)
+        # Duration entry next to time label
+        dur_entry = Gtk.Entry()
+        dur_entry.set_width_chars(6)
+        dur_entry.set_placeholder_text("30m")
+        dur_entry.set_tooltip_text("Duración total de anotaciones")
+        dur_entry.set_text(duration_text)
+        dur_entry.set_editable(False)
+        dur_entry.set_can_focus(False)
+        dur_entry.set_has_frame(False)
+        time_box.pack_start(dur_entry, False, False, 0)
+
+        # Imputed status icon (non-editable)
+        all_imputed = all(a.imputed for a in entry.annotations) if entry.annotations else entry.imputed
+        if all_imputed:
+            imputed_icon = Gtk.Label(label="✅")
+            imputed_icon.set_tooltip_text("Imputado en YouTrack")
+        else:
+            imputed_icon = Gtk.Label(label="⏳")
+            imputed_icon.set_tooltip_text("Pendiente de imputar")
+        time_box.pack_start(imputed_icon, False, False, 0)
+
+        header.pack_start(time_box, False, False, 0)
 
         # Spacer
         header.pack_start(Gtk.Label(label=""), True, True, 0)
 
-        # Action buttons - compact, all on the right
-        btn_add = Gtk.Button.new_from_icon_name("list-add", Gtk.IconSize.SMALL_TOOLBAR)
-        btn_add.set_tooltip_text("Añadir anotación")
-        btn_add.connect("clicked", lambda _b, eid=entry.id: self._on_add_annotation(eid))
-        header.pack_start(btn_add, False, False, 0)
-
-        # Delete entry
-        btn_del = Gtk.Button.new_from_icon_name("user-trash", Gtk.IconSize.SMALL_TOOLBAR)
-        btn_del.set_tooltip_text("Eliminar entrada")
-        btn_del.connect("clicked", lambda _b, eid=entry.id: self._confirm_delete(eid))
-        header.pack_start(btn_del, False, False, 0)
+        # YouTrack bulk impute button (if applicable)
+        has_yt = YouTrackClient is not None
+        if has_yt and self.app.config.youtrack_url and self.app.config.youtrack_token:
+            annotations_to_impute = [a for a in entry.annotations if a.youtrack_issue_id and not a.imputed and a.duration_minutes > 0]
+            if annotations_to_impute:
+                btn_bulk = Gtk.Button.new_from_icon_name("document-send", Gtk.IconSize.SMALL_TOOLBAR)
+                btn_bulk.set_tooltip_text(f"Imputar {len(annotations_to_impute)} anotación(es) a YouTrack")
+                btn_bulk.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_bulk_impute(eid))
+                header.pack_start(btn_bulk, False, False, 0)
 
         main_box.pack_start(header, False, False, 0)
 
@@ -660,11 +705,14 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         self.app.entry_rows[entry.id] = main_box
         return frame
 
-    def _calculate_interval_duration(self, hour_start: str, hour_end: str) -> int:
-        """Calculate duration in minutes between two times."""
+    def _calculate_entry_duration(self, entry: Entry) -> int:
+        """Calculate total duration in minutes from all annotations."""
+        if entry.annotations:
+            return sum(a.duration_minutes for a in entry.annotations)
+        # Fallback: calculate from interval
         try:
-            sh, sm = map(int, hour_start.split(":"))
-            eh, em = map(int, hour_end.split(":"))
+            sh, sm = map(int, entry.hour_start.split(":"))
+            eh, em = map(int, entry.hour_end.split(":"))
             duration = (eh * 60 + em) - (sh * 60 + sm)
             if duration <= 0:
                 duration += 24 * 60
@@ -699,11 +747,11 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         # Controls box (compact, right-aligned)
         controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
 
-        # Duration entry (compact)
+        # Duration entry (editable per annotation)
         dur_entry = Gtk.Entry()
         dur_entry.set_width_chars(5)
         dur_entry.set_placeholder_text("30m")
-        dur_entry.set_tooltip_text("Duración")
+        dur_entry.set_tooltip_text("Duración (ej: 30m, 1h, 1h30m)")
         if annotation and annotation.duration_minutes > 0:
             dur_entry.set_text(format_duration(annotation.duration_minutes) if format_duration else f"{annotation.duration_minutes}m")
         if annotation:
@@ -730,15 +778,17 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
                     btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_link(eid))
             controls.pack_start(btn_yt, False, False, 0)
 
-        # Imputed checkbox (compact, no label)
-        chk = Gtk.CheckButton()
-        chk.set_active(annotation.imputed if annotation else False)
-        chk.set_tooltip_text("Imputado")
+        # Imputed status icon (non-editable, informative only)
         if annotation:
-            chk.connect("toggled", lambda c, aid=annotation.id: self._on_annotation_imputed(aid, c.get_active()))
-        controls.pack_start(chk, False, False, 0)
+            if annotation.imputed:
+                imputed_label = Gtk.Label(label="✅")
+                imputed_label.set_tooltip_text("Imputado en YouTrack")
+            else:
+                imputed_label = Gtk.Label(label="⏳")
+                imputed_label.set_tooltip_text("Pendiente de imputar")
+            controls.pack_start(imputed_label, False, False, 0)
 
-        # Delete button
+        # Delete annotation button (per annotation)
         if annotation:
             btn_del = Gtk.Button.new_from_icon_name("window-close", Gtk.IconSize.MENU)
             btn_del.set_relief(Gtk.ReliefStyle.NONE)
