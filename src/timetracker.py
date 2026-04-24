@@ -589,62 +589,323 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         self._update_summary()
 
     def _create_entry_row(self, entry: Entry) -> Gtk.Box:
-        """Create a row widget for a single entry."""
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        box.set_margin_top(4)
-        box.set_margin_bottom(4)
+        """Create a row widget for a single entry with annotations."""
+        # Main container (vertical)
+        main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        main_box.set_margin_top(6)
+        main_box.set_margin_bottom(6)
+        main_box.set_margin_left(8)
+        main_box.set_margin_right(8)
 
-        time_label = Gtk.Label(label=f"<b>{entry.hour_start} – {entry.hour_end}</b>", use_markup=True)
+        # Style frame
+        frame = Gtk.Frame()
+        frame.add(main_box)
+        frame.set_shadow_type(Gtk.ShadowType.IN)
+
+        # Header row with time and action buttons
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        header.set_margin_top(6)
+        header.set_margin_bottom(4)
+        header.set_margin_left(8)
+        header.set_margin_right(8)
+
+        time_label = Gtk.Label(label=f"<big><b>{entry.hour_start} – {entry.hour_end}</b></big>", use_markup=True)
         time_label.set_width_chars(14)
-        box.pack_start(time_label, False, False, 0)
+        header.pack_start(time_label, False, False, 0)
 
-        entry_text = entry.note or ""
-        text_view = Gtk.TextView()
-        text_view.set_wrap_mode(Gtk.WrapMode.WORD)
-        text_view.get_buffer().set_text(entry_text)
-        text_view.set_hexpand(True)
-        text_view.set_vexpand(False)
-        # Calculate height based on number of lines (min 1, max 5 visible lines)
-        line_count = max(1, min(entry_text.count('\n') + 1, 5))
-        text_view.set_property("height-request", line_count * 24)
-        text_view.set_top_margin(4)
-        text_view.set_bottom_margin(4)
-        text_view.set_left_margin(6)
-        text_view.set_right_margin(6)
-        debouncer = Debouncer(lambda eid=entry.id, tv=text_view: self._save_note_from_textview(eid, tv))
-        text_view.get_buffer().connect("changed", lambda _b, d=debouncer: d.call())
-        # Ctrl+Enter forces immediate save
-        # Use connect_after so we run after TextView's internal handler
-        text_view.connect_after(
-            "key-press-event",
-            lambda _tv, event, eid=entry.id, db=debouncer: self._on_textview_key_press(event, eid, db),
-        )
-        box.pack_start(text_view, True, True, 0)
+        # Spacer
+        header.pack_start(Gtk.Label(label=""), True, True, 0)
 
-        chk = Gtk.CheckButton(label="✓ Imputado")
-        chk.set_active(entry.imputed)
-        chk.connect("toggled", lambda c, eid=entry.id: self._on_imputed_toggled(eid, c.get_active()))
-        box.pack_start(chk, False, False, 0)
+        # Add annotation button
+        btn_add_annot = Gtk.Button(label="➕ Anotación")
+        btn_add_annot.set_tooltip_text("Añadir anotación a esta entrada")
+        btn_add_annot.connect("clicked", lambda _b, eid=entry.id: self._on_add_annotation(eid))
+        header.pack_start(btn_add_annot, False, False, 0)
 
-        # YouTrack link button
+        # YouTrack bulk impute button (if any annotation has issue)
         has_youtrack = YouTrackClient is not None
         if has_youtrack and self.app.config.youtrack_url and self.app.config.youtrack_token:
-            if entry.youtrack_issue_id:
+            btn_yt_bulk = Gtk.Button(label="⏱️ YouTrack")
+            btn_yt_bulk.set_tooltip_text("Imputar todas las anotaciones a YouTrack")
+            btn_yt_bulk.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_bulk_impute(eid))
+            header.pack_start(btn_yt_bulk, False, False, 0)
+
+        # Delete entry button
+        btn_del = Gtk.Button(label="🗑️")
+        btn_del.set_tooltip_text("Eliminar entrada completa")
+        btn_del.connect("clicked", lambda _b, eid=entry.id: self._confirm_delete(eid))
+        header.pack_start(btn_del, False, False, 0)
+
+        main_box.pack_start(header, False, False, 0)
+
+        # Separator
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        main_box.pack_start(sep, False, False, 0)
+
+        # Annotations container
+        annotations_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        annotations_box.set_margin_left(12)
+        annotations_box.set_margin_right(8)
+        annotations_box.set_margin_bottom(6)
+        main_box.pack_start(annotations_box, False, False, 0)
+
+        # Create annotation rows
+        if entry.annotations:
+            for annotation in entry.annotations:
+                annot_row = self._create_annotation_row(entry, annotation)
+                annotations_box.pack_start(annot_row, False, False, 0)
+        else:
+            # Show legacy note as first annotation if exists
+            if entry.note:
+                annot_row = self._create_annotation_row(entry, None, legacy_note=entry.note)
+                annotations_box.pack_start(annot_row, False, False, 0)
+
+        self.app.entry_rows[entry.id] = main_box
+        return main_box
+
+    def _create_annotation_row(self, entry: Entry, annotation, legacy_note: str = None) -> Gtk.Box:
+        """Create a row for a single annotation."""
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.set_margin_top(2)
+        box.set_margin_bottom(2)
+
+        # Note text
+        note_text = annotation.note if annotation else legacy_note or ""
+        text_view = Gtk.TextView()
+        text_view.set_wrap_mode(Gtk.WrapMode.WORD)
+        text_view.get_buffer().set_text(note_text)
+        text_view.set_hexpand(True)
+        text_view.set_vexpand(False)
+        line_count = max(1, min(note_text.count('\n') + 1, 3))
+        text_view.set_property("height-request", line_count * 22)
+        text_view.set_top_margin(2)
+        text_view.set_bottom_margin(2)
+        text_view.set_left_margin(4)
+        text_view.set_right_margin(4)
+
+        if annotation:
+            debouncer = Debouncer(
+                lambda aid=annotation.id, tv=text_view: self._save_annotation_note(aid, tv)
+            )
+            text_view.get_buffer().connect("changed", lambda _b, d=debouncer: d.call())
+
+        box.pack_start(text_view, True, True, 0)
+
+        # Duration entry
+        dur_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        dur_label = Gtk.Label(label="⏱️")
+        dur_box.pack_start(dur_label, False, False, 0)
+        dur_entry = Gtk.Entry()
+        dur_entry.set_width_chars(6)
+        dur_entry.set_placeholder_text("45m")
+        if annotation and annotation.duration_minutes > 0:
+            dur_entry.set_text(format_duration(annotation.duration_minutes) if format_duration else f"{annotation.duration_minutes}m")
+        if annotation:
+            dur_entry.connect("changed", lambda e, aid=annotation.id: self._on_duration_changed(aid, e.get_text()))
+        dur_box.pack_start(dur_entry, False, False, 0)
+        box.pack_start(dur_box, False, False, 0)
+
+        # Imputed checkbox
+        chk = Gtk.CheckButton(label="✓")
+        chk.set_active(annotation.imputed if annotation else False)
+        chk.set_tooltip_text("Imputado")
+        if annotation:
+            chk.connect("toggled", lambda c, aid=annotation.id: self._on_annotation_imputed(aid, c.get_active()))
+        box.pack_start(chk, False, False, 0)
+
+        # YouTrack button
+        has_youtrack = YouTrackClient is not None
+        if has_youtrack and self.app.config.youtrack_url and self.app.config.youtrack_token:
+            yt_issue_id = annotation.youtrack_issue_id if annotation else entry.youtrack_issue_id
+            if yt_issue_id:
                 btn_yt = Gtk.Button(label="⏱️")
-                btn_yt.set_tooltip_text("Imputar tiempo a YouTrack")
-                btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_log_time(eid))
+                btn_yt.set_tooltip_text(f"Imputar a {yt_issue_id}")
+                if annotation:
+                    btn_yt.connect("clicked", lambda _b, aid=annotation.id: self._on_annotation_youtrack_log(aid))
+                else:
+                    btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_log_time(eid))
             else:
                 btn_yt = Gtk.Button(label="🔗")
                 btn_yt.set_tooltip_text("Vincular con YouTrack")
-                btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_link(eid))
+                if annotation:
+                    btn_yt.connect("clicked", lambda _b, aid=annotation.id: self._on_annotation_youtrack_link(aid))
+                else:
+                    btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_link(eid))
             box.pack_start(btn_yt, False, False, 0)
 
-        btn_del = Gtk.Button(label="🗑️")
-        btn_del.connect("clicked", lambda _b, eid=entry.id: self._confirm_delete(eid))
-        box.pack_start(btn_del, False, False, 0)
+        # Delete annotation button
+        if annotation:
+            btn_del = Gtk.Button(label="✕")
+            btn_del.set_tooltip_text("Eliminar anotación")
+            btn_del.connect("clicked", lambda _b, aid=annotation.id: self._confirm_delete_annotation(aid))
+            box.pack_start(btn_del, False, False, 0)
 
-        self.app.entry_rows[entry.id] = box
         return box
+
+    def _on_add_annotation(self, entry_id: int):
+        """Add a new annotation to an entry."""
+        try:
+            annot_id = self.app.db.create_annotation(entry_id)
+            self.load_entries()
+        except DatabaseError as e:
+            print(f"Failed to add annotation: {e}", file=sys.stderr)
+
+    def _save_annotation_note(self, annotation_id: int, text_view: Gtk.TextView):
+        """Save annotation note."""
+        buffer = text_view.get_buffer()
+        start = buffer.get_start_iter()
+        end = buffer.get_end_iter()
+        text = buffer.get_text(start, end, False)
+        try:
+            self.app.db.update_annotation_note(annotation_id, text)
+        except DatabaseError as e:
+            print(f"Failed to save annotation note: {e}", file=sys.stderr)
+
+    def _on_duration_changed(self, annotation_id: int, text: str):
+        """Update annotation duration."""
+        try:
+            minutes = parse_duration(text) if parse_duration else int(text or 0)
+            self.app.db.update_annotation_duration(annotation_id, minutes)
+        except (ValueError, TypeError) as e:
+            print(f"Invalid duration: {e}", file=sys.stderr)
+
+    def _on_annotation_imputed(self, annotation_id: int, imputed: bool):
+        """Toggle annotation imputed status."""
+        try:
+            self.app.db.update_annotation_imputed(annotation_id, imputed)
+        except DatabaseError as e:
+            print(f"Failed to update annotation imputed: {e}", file=sys.stderr)
+
+    def _confirm_delete_annotation(self, annotation_id: int):
+        """Delete an annotation."""
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.YES_NO,
+            text="¿Eliminar esta anotación?",
+        )
+        response = dialog.run()
+        dialog.destroy()
+
+        if response == Gtk.ResponseType.YES:
+            try:
+                self.app.db.delete_annotation(annotation_id)
+                self.load_entries()
+            except DatabaseError as e:
+                print(f"Failed to delete annotation: {e}", file=sys.stderr)
+
+    def _on_annotation_youtrack_link(self, annotation_id: int):
+        """Link annotation to YouTrack issue."""
+        if YouTrackClient is None:
+            self._show_error_dialog("Integración con YouTrack no disponible.")
+            return
+        if not self.app.config.youtrack_url or not self.app.config.youtrack_token:
+            self._show_error_dialog("Configura YouTrack URL y Token en Configuración primero.")
+            return
+
+        try:
+            client = YouTrackClient(self.app.config.youtrack_url, self.app.config.youtrack_token)
+        except Exception as e:
+            self._show_error_dialog(f"Error al crear cliente YouTrack: {e}")
+            return
+
+        annotation = self.app.db.get_annotation(annotation_id)
+        current_issue_id = annotation.youtrack_issue_id if annotation else None
+
+        dialog = YouTrackLinkDialog(self, client, current_issue_id)
+        dialog.run()
+        if dialog.selected_issue:
+            try:
+                self.app.db.update_annotation_youtrack_issue(annotation_id, dialog.selected_issue.id)
+                self.load_entries()
+            except DatabaseError as e:
+                print(f"Failed to link annotation: {e}", file=sys.stderr)
+        dialog.destroy()
+
+    def _on_annotation_youtrack_log(self, annotation_id: int):
+        """Log time for annotation to YouTrack."""
+        annotation = self.app.db.get_annotation(annotation_id)
+        if not annotation or not annotation.youtrack_issue_id:
+            return
+
+        # Default duration from annotation
+        default_duration = format_duration(annotation.duration_minutes) if (format_duration and annotation.duration_minutes > 0) else "1h"
+        default_desc = annotation.note or ""
+
+        dialog = YouTrackWorkItemDialog(
+            self, annotation.youtrack_issue_id, default_duration, default_desc
+        )
+        dialog.run()
+        if dialog.submitted:
+            try:
+                minutes = parse_duration(dialog.get_duration_text())
+            except ValueError as e:
+                self._show_error_dialog(f"Duración inválida: {e}")
+                dialog.destroy()
+                return
+
+            try:
+                client = YouTrackClient(self.app.config.youtrack_url, self.app.config.youtrack_token)
+                client.add_work_item(
+                    annotation.youtrack_issue_id,
+                    minutes=minutes,
+                    description=dialog.get_description(),
+                )
+                self.app.db.update_annotation_imputed(annotation_id, True)
+                self.load_entries()
+            except YouTrackError as e:
+                self._show_error_dialog(f"Error al imputar: {e}")
+            except DatabaseError as e:
+                print(f"Failed to update annotation: {e}", file=sys.stderr)
+        dialog.destroy()
+
+    def _on_youtrack_bulk_impute(self, entry_id: int):
+        """Impute all annotations of an entry to YouTrack."""
+        entry = next((e for e in self.app.entries if e.id == entry_id), None)
+        if not entry:
+            return
+
+        annotations_to_impute = [a for a in entry.annotations if a.youtrack_issue_id and not a.imputed and a.duration_minutes > 0]
+        if not annotations_to_impute:
+            self._show_error_dialog("No hay anotaciones con issue vinculada y duración para imputar.")
+            return
+
+        try:
+            client = YouTrackClient(self.app.config.youtrack_url, self.app.config.youtrack_token)
+        except Exception as e:
+            self._show_error_dialog(f"Error: {e}")
+            return
+
+        errors = []
+        for annotation in annotations_to_impute:
+            try:
+                client.add_work_item(
+                    annotation.youtrack_issue_id,
+                    minutes=annotation.duration_minutes,
+                    description=annotation.note or "",
+                )
+                self.app.db.update_annotation_imputed(annotation.id, True)
+            except YouTrackError as e:
+                errors.append(f"{annotation.youtrack_issue_id}: {e}")
+
+        if errors:
+            self._show_error_dialog(f"Errores en imputación:\n" + "\n".join(errors))
+        else:
+            self._show_info_dialog(f"✅ Imputadas {len(annotations_to_impute)} anotaciones a YouTrack")
+        self.load_entries()
+
+    def _show_info_dialog(self, message: str):
+        """Show an info dialog."""
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.INFO,
+            buttons=Gtk.ButtonsType.OK,
+            text=message,
+        )
+        dialog.run()
+        dialog.destroy()
 
     def _get_text_view_text(self, text_view: Gtk.TextView) -> str:
         """Extract text from a Gtk.TextView."""
@@ -717,11 +978,18 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
                 print(f"Failed to delete entry: {e}", file=sys.stderr)
 
     def _update_summary(self):
-        """Update summary label."""
-        total = len(self.app.entries)
-        imputed = sum(1 for e in self.app.entries if e.imputed)
-        pending = total - imputed
-        self.summary_label.set_text(f"Total: {total} | ✅ Imputadas: {imputed} | ⏳ Pendientes: {pending}")
+        """Update summary label counting entries and annotations."""
+        total_entries = len(self.app.entries)
+        total_annotations = sum(len(e.annotations) for e in self.app.entries)
+        imputed_annotations = sum(
+            sum(1 for a in e.annotations if a.imputed)
+            for e in self.app.entries
+        )
+        pending_annotations = total_annotations - imputed_annotations
+        self.summary_label.set_text(
+            f"Entradas: {total_entries} | Anotaciones: {total_annotations} | "
+            f"✅ Imputadas: {imputed_annotations} | ⏳ Pendientes: {pending_annotations}"
+        )
 
     def _on_imputed_toggled(self, entry_id: int, imputed: bool):
         """Handle imputed checkbox toggle."""
