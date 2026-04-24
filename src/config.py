@@ -23,6 +23,8 @@ class Config:
     skip_weekends: bool = True
     work_days: List[str] = field(default_factory=lambda: ["monday", "tuesday", "wednesday", "thursday", "friday"])
     minimize_to_tray: bool = True
+    youtrack_url: str = ""
+    youtrack_token: str = ""
 
     def __post_init__(self):
         # Validate and correct values
@@ -66,6 +68,8 @@ class Config:
             skip_weekends=data.get("skip_weekends", True),
             work_days=data.get("work_days", ["monday", "tuesday", "wednesday", "thursday", "friday"]),
             minimize_to_tray=data.get("minimize_to_tray", True),
+            youtrack_url=data.get("youtrack_url", ""),
+            youtrack_token=data.get("youtrack_token", ""),
         )
 
 

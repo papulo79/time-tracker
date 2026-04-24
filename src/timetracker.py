@@ -18,6 +18,15 @@ from gi.repository import Gtk, Gdk, GLib, Notify
 from db import Database, Entry, DatabaseError
 from config import load_config, save_config, Config
 
+# YouTrack integration (optional)
+YouTrackClient = None
+YouTrackError = None
+parse_duration = None
+try:
+    from youtrack_client import YouTrackClient, YouTrackError, parse_duration, format_duration
+except ImportError:
+    pass
+
 # Try to import AppIndicator, fallback gracefully if not available
 AppIndicator3 = None
 HAS_APPINDICATOR = False
@@ -189,6 +198,8 @@ class SettingsDialog(Gtk.Dialog):
             ("Sonido:", self._switch("sound_enabled")),
             ("Omitir fines de semana:", self._switch("skip_weekends")),
             ("Minimizar a bandeja:", self._switch("minimize_to_tray")),
+            ("YouTrack URL:", self._entry("youtrack_url")),
+            ("YouTrack Token:", self._entry("youtrack_token")),
         ]:
             label = Gtk.Label(label=label_text)
             label.set_halign(Gtk.Align.END)
@@ -254,6 +265,127 @@ class SettingsDialog(Gtk.Dialog):
         self.config.work_days = [d for d, chk in self.day_checks.items() if chk.get_active()]
         save_config(self.config)
         self.close()
+
+
+class YouTrackLinkDialog(Gtk.Dialog):
+    """Dialog to link an entry to a YouTrack issue."""
+
+    def __init__(self, parent, issues: list, current_issue_id: Optional[str] = None):
+        super().__init__(title="🔗 Vincular con YouTrack", transient_for=parent, flags=Gtk.DialogFlags.MODAL)
+        self.set_default_size(500, 400)
+        self.selected_issue = None
+
+        content = self.get_content_area()
+        content.set_spacing(12)
+        content.set_border_width(12)
+
+        label = Gtk.Label(label="<b>Selecciona una issue:</b>", use_markup=True)
+        label.set_halign(Gtk.Align.START)
+        content.pack_start(label, False, False, 0)
+
+        self.list_box = Gtk.ListBox()
+        self.list_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_vexpand(True)
+        scrolled.add(self.list_box)
+        content.pack_start(scrolled, True, True, 0)
+
+        self._populate_issues(issues, current_issue_id)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_box.set_halign(Gtk.Align.END)
+
+        btn_cancel = Gtk.Button(label="Cancelar")
+        btn_cancel.connect("clicked", lambda _: self.close())
+        btn_box.pack_start(btn_cancel, False, False, 0)
+
+        btn_link = Gtk.Button(label="🔗 Vincular")
+        btn_link.get_style_context().add_class("suggested-action")
+        btn_link.connect("clicked", self._on_link)
+        btn_box.pack_start(btn_link, False, False, 0)
+
+        content.pack_start(btn_box, False, False, 0)
+        content.show_all()
+
+    def _populate_issues(self, issues: list, current_issue_id: Optional[str]):
+        for issue in issues:
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            box.set_border_width(6)
+            lbl = Gtk.Label(label=f"<b>{issue.id_readable}</b>  {issue.summary}", use_markup=True)
+            lbl.set_halign(Gtk.Align.START)
+            lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+            box.pack_start(lbl, True, True, 0)
+            row.add(box)
+            row.set_data("issue", issue)
+            self.list_box.add(row)
+            if issue.id == current_issue_id:
+                self.list_box.select_row(row)
+
+    def _on_link(self, _):
+        row = self.list_box.get_selected_row()
+        if row:
+            self.selected_issue = row.get_data("issue")
+        self.close()
+
+
+class YouTrackWorkItemDialog(Gtk.Dialog):
+    """Dialog to log time to YouTrack."""
+
+    def __init__(self, parent, issue_id_readable: str, default_duration: str, default_description: str):
+        super().__init__(title="⏱️ Imputar a YouTrack", transient_for=parent, flags=Gtk.DialogFlags.MODAL)
+        self.set_default_size(400, 250)
+        self.submitted = False
+
+        content = self.get_content_area()
+        content.set_spacing(12)
+        content.set_border_width(12)
+
+        issue_label = Gtk.Label(label=f"<b>Issue:</b> {issue_id_readable}", use_markup=True)
+        issue_label.set_halign(Gtk.Align.START)
+        content.pack_start(issue_label, False, False, 0)
+
+        # Duration
+        dur_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        dur_label = Gtk.Label(label="Duración:")
+        dur_box.pack_start(dur_label, False, False, 0)
+        self.dur_entry = Gtk.Entry(text=default_duration)
+        self.dur_entry.set_placeholder_text("ej: 1h 30m")
+        dur_box.pack_start(self.dur_entry, True, True, 0)
+        content.pack_start(dur_box, False, False, 0)
+
+        # Description
+        desc_label = Gtk.Label(label="Descripción:")
+        desc_label.set_halign(Gtk.Align.START)
+        content.pack_start(desc_label, False, False, 0)
+        self.desc_entry = Gtk.Entry(text=default_description)
+        self.desc_entry.set_placeholder_text("Descripción del trabajo realizado")
+        content.pack_start(self.desc_entry, True, True, 0)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btn_box.set_halign(Gtk.Align.END)
+
+        btn_cancel = Gtk.Button(label="Cancelar")
+        btn_cancel.connect("clicked", lambda _: self.close())
+        btn_box.pack_start(btn_cancel, False, False, 0)
+
+        btn_submit = Gtk.Button(label="⏱️ Imputar")
+        btn_submit.get_style_context().add_class("suggested-action")
+        btn_submit.connect("clicked", self._on_submit)
+        btn_box.pack_start(btn_submit, False, False, 0)
+
+        content.pack_start(btn_box, False, False, 0)
+        content.show_all()
+
+    def _on_submit(self, _):
+        self.submitted = True
+        self.close()
+
+    def get_duration_text(self) -> str:
+        return self.dur_entry.get_text()
+
+    def get_description(self) -> str:
+        return self.desc_entry.get_text()
 
 
 class TimeTrackerWindow(Gtk.ApplicationWindow):
@@ -394,6 +526,19 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
         chk.set_active(entry.imputed)
         chk.connect("toggled", lambda c, eid=entry.id: self._on_imputed_toggled(eid, c.get_active()))
         box.pack_start(chk, False, False, 0)
+
+        # YouTrack link button
+        has_youtrack = YouTrackClient is not None
+        if has_youtrack and self.app.config.youtrack_url and self.app.config.youtrack_token:
+            if entry.youtrack_issue_id:
+                btn_yt = Gtk.Button(label="⏱️")
+                btn_yt.set_tooltip_text("Imputar tiempo a YouTrack")
+                btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_log_time(eid))
+            else:
+                btn_yt = Gtk.Button(label="🔗")
+                btn_yt.set_tooltip_text("Vincular con YouTrack")
+                btn_yt.connect("clicked", lambda _b, eid=entry.id: self._on_youtrack_link(eid))
+            box.pack_start(btn_yt, False, False, 0)
 
         btn_del = Gtk.Button(label="🗑️")
         btn_del.connect("clicked", lambda _b, eid=entry.id: self._confirm_delete(eid))
@@ -541,6 +686,97 @@ class TimeTrackerWindow(Gtk.ApplicationWindow):
     def _on_settings(self, _button):
         """Open settings dialog."""
         dialog = SettingsDialog(self, self.app.config)
+        dialog.run()
+        dialog.destroy()
+
+    def _on_youtrack_link(self, entry_id: int):
+        """Open dialog to link entry to a YouTrack issue."""
+        if YouTrackClient is None:
+            return
+        try:
+            client = YouTrackClient(self.app.config.youtrack_url, self.app.config.youtrack_token)
+            issues = client.get_my_open_issues()
+        except YouTrackError as e:
+            self._show_error_dialog(f"Error de YouTrack: {e}")
+            return
+        except Exception as e:
+            self._show_error_dialog(f"Error inesperado: {e}")
+            return
+
+        if not issues:
+            self._show_error_dialog("No se encontraron issues abiertas asignadas a ti.")
+            return
+
+        entry = next((e for e in self.app.entries if e.id == entry_id), None)
+        current_issue_id = entry.youtrack_issue_id if entry else None
+
+        dialog = YouTrackLinkDialog(self, issues, current_issue_id)
+        dialog.run()
+        if dialog.selected_issue:
+            try:
+                self.app.db.update_youtrack_issue(entry_id, dialog.selected_issue.id)
+                self.load_entries()
+            except DatabaseError as e:
+                print(f"Failed to link issue: {e}", file=sys.stderr)
+        dialog.destroy()
+
+    def _on_youtrack_log_time(self, entry_id: int):
+        """Open dialog to log time to YouTrack."""
+        entry = next((e for e in self.app.entries if e.id == entry_id), None)
+        if not entry or not entry.youtrack_issue_id:
+            return
+
+        # Calculate default duration from interval
+        try:
+            start_h, start_m = map(int, entry.hour_start.split(":"))
+            end_h, end_m = map(int, entry.hour_end.split(":"))
+            duration_min = (end_h * 60 + end_m) - (start_h * 60 + start_m)
+            if duration_min <= 0:
+                duration_min += 24 * 60
+            default_duration = format_duration(duration_min) if format_duration else f"{duration_min}m"
+        except (ValueError, AttributeError):
+            default_duration = "1h"
+
+        default_desc = entry.note or ""
+        # Strip timestamps from description
+        lines = [line.split("] ", 1)[-1] if "] " in line else line for line in default_desc.split("\n")]
+        default_desc = " ".join(lines).strip()[:100]
+
+        dialog = YouTrackWorkItemDialog(self, entry.youtrack_issue_id, default_duration, default_desc)
+        dialog.run()
+        if dialog.submitted:
+            try:
+                minutes = parse_duration(dialog.get_duration_text())
+            except ValueError as e:
+                self._show_error_dialog(f"Duración inválida: {e}")
+                dialog.destroy()
+                return
+
+            try:
+                client = YouTrackClient(self.app.config.youtrack_url, self.app.config.youtrack_token)
+                client.add_work_item(
+                    entry.youtrack_issue_id,
+                    minutes=minutes,
+                    description=dialog.get_description(),
+                )
+                # Mark as imputed locally
+                self.app.db.update_imputed(entry_id, True)
+                self.load_entries()
+            except YouTrackError as e:
+                self._show_error_dialog(f"Error al imputar: {e}")
+            except DatabaseError as e:
+                print(f"Failed to update imputed status: {e}", file=sys.stderr)
+        dialog.destroy()
+
+    def _show_error_dialog(self, message: str):
+        """Show a simple error dialog."""
+        dialog = Gtk.MessageDialog(
+            transient_for=self,
+            flags=Gtk.DialogFlags.MODAL,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK,
+            text=message,
+        )
         dialog.run()
         dialog.destroy()
 

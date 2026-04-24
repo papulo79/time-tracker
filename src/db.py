@@ -18,10 +18,16 @@ CREATE TABLE IF NOT EXISTS entries (
     hour_end TEXT NOT NULL,
     note TEXT,
     imputed INTEGER DEFAULT 0,
+    youtrack_issue_id TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_entries_date_hours ON entries(date, hour_start, hour_end);
 """
+
+# Migration for existing databases
+_MIGRATIONS = [
+    "ALTER TABLE entries ADD COLUMN youtrack_issue_id TEXT;",
+]
 
 
 @dataclass
@@ -32,6 +38,7 @@ class Entry:
     hour_end: str
     note: Optional[str]
     imputed: bool
+    youtrack_issue_id: Optional[str]
     created_at: str
 
 
@@ -66,6 +73,23 @@ class Database:
         with self._connect() as conn:
             conn.executescript(SCHEMA)
             conn.commit()
+            self._run_migrations(conn)
+
+    def _run_migrations(self, conn: sqlite3.Connection) -> None:
+        """Apply migrations for existing databases."""
+        # Check if youtrack_issue_id column exists
+        cursor = conn.execute("PRAGMA table_info(entries)")
+        columns = {row[1] for row in cursor.fetchall()}
+        for migration in _MIGRATIONS:
+            # Extract column name from ALTER TABLE statement
+            if "ADD COLUMN" in migration:
+                col_name = migration.split("ADD COLUMN")[1].split()[0]
+                if col_name not in columns:
+                    try:
+                        conn.execute(migration)
+                        conn.commit()
+                    except sqlite3.Error as e:
+                        print(f"Migration failed (may already exist): {e}", file=sys.stderr)
 
     def _execute(self, query: str, params: tuple = ()) -> sqlite3.Cursor:
         """Execute a query with error handling."""
@@ -145,6 +169,12 @@ class Database:
             (1 if imputed else 0, entry_id),
         )
 
+    def update_youtrack_issue(self, entry_id: int, issue_id: Optional[str]) -> None:
+        self._execute(
+            "UPDATE entries SET youtrack_issue_id = ? WHERE id = ?",
+            (issue_id, entry_id),
+        )
+
     def delete_entry(self, entry_id: int) -> None:
         self._execute("DELETE FROM entries WHERE id = ?", (entry_id,))
 
@@ -197,5 +227,6 @@ class Database:
             hour_end=row["hour_end"],
             note=row["note"],
             imputed=bool(row["imputed"]),
+            youtrack_issue_id=row["youtrack_issue_id"],
             created_at=row["created_at"],
         )
